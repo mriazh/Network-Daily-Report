@@ -630,11 +630,10 @@ def _create_daily_cmp_file(path: Path, date_iso: str, data: list[tuple[str, floa
 
 
 def _create_monthly_cmp_file(path: Path, data: list[tuple[str, float]]) -> None:
-    """Create a CMP monthly usage Excel file for testing."""
+    """Create a CMP monthly file whose rows all carry one explicit cutoff (2026-10-12)."""
     wb = Workbook()
     ws = wb.active
     ws.append(["Date", "ICCID", "UsageBytes"])
-    # Monthly file has cumulative data, date can be the last day of month
     for iccid, usage_bytes in data:
         ws.append(["2026-10-12", iccid, int(usage_bytes)])
     wb.save(path)
@@ -797,6 +796,155 @@ def test_iot_summary_multiple_daily_files_accumulation(tmp_path: Path):
     assert summary.total_usage_gb == 0.0
     assert summary.top_periodic[0][0] in ("SITE-A", "SITE-B")
     assert summary.top_periodic[0][1] == 3.5
+
+
+def _create_monthly_cmp_file_dated(
+    path: Path, cutoff: str, data: list[tuple[str, float]]
+) -> None:
+    """Create a CMP monthly file whose rows all repeat one explicit cutoff date."""
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Date", "ICCID", "UsageBytes"])
+    for iccid, usage_bytes in data:
+        ws.append([cutoff, iccid, int(usage_bytes)])
+    wb.save(path)
+
+
+def _create_month_only_monthly_file(path: Path, data: list[tuple[str, float]]) -> None:
+    """Create a real-shaped archived monthly file: one 'YYYY-MM' label per row, no day."""
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Date", "ICCID", "UsageBytes"])
+    for iccid, usage_bytes in data:
+        ws.append(["2026-12", iccid, int(usage_bytes)])
+    wb.save(path)
+
+
+def test_iot_summary_stale_monthly_does_not_override_dailies(tmp_path: Path):
+    """A misleading November monthly file must not override December dailies (regression)."""
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+
+    mapping_file = tmp_path / "iccid_mapping.xlsx"
+    _create_iccid_mapping_file(mapping_file, [("8988234000001234567", "SITE-A")])
+
+    _create_daily_cmp_file(
+        raw_dir / "report_20261205_DAILY_USAGE_by_SIM.xlsx",
+        "2026-12-05",
+        [("8988234000001234567", 1_073_741_824)],  # 1 GB
+    )
+    # Misleading filename says December, but the sheet's cutoff is in November.
+    _create_monthly_cmp_file_dated(
+        raw_dir / "report_202612_MONTHLY_USAGE_by_SIM.xlsx",
+        "2026-11-30",
+        [("8988234000001234567", 99_000_000_000)],
+    )
+
+    summary = collect_iot_summary(raw_dir, "2026-12-05", mapping_file)
+    assert summary is not None
+    assert summary.top_periodic == [("SITE-A", 1.0)]
+
+
+def test_iot_summary_future_monthly_rejected(tmp_path: Path):
+    """A monthly file whose cutoff is after the target date is rejected."""
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+
+    mapping_file = tmp_path / "iccid_mapping.xlsx"
+    _create_iccid_mapping_file(mapping_file, [("8988234000001234567", "SITE-A")])
+
+    _create_daily_cmp_file(
+        raw_dir / "report_20261205_DAILY_USAGE_by_SIM.xlsx",
+        "2026-12-05",
+        [("8988234000001234567", 1_073_741_824)],  # 1 GB
+    )
+    # Cutoff 2026-12-31 is past the 2026-12-05 target.
+    _create_monthly_cmp_file_dated(
+        raw_dir / "report_202612_MONTHLY_USAGE_by_SIM.xlsx",
+        "2026-12-31",
+        [("8988234000001234567", 50_000_000_000)],
+    )
+
+    summary = collect_iot_summary(raw_dir, "2026-12-05", mapping_file)
+    assert summary is not None
+    assert summary.top_periodic == [("SITE-A", 1.0)]
+
+
+def test_iot_summary_valid_matching_monthly_used(tmp_path: Path):
+    """A monthly file with an explicit in-month cutoff on/before target is used."""
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+
+    mapping_file = tmp_path / "iccid_mapping.xlsx"
+    _create_iccid_mapping_file(
+        mapping_file,
+        [("8988234000001234567", "SITE-A"), ("8988234000001234568", "SITE-B")],
+    )
+
+    _create_daily_cmp_file(
+        raw_dir / "report_20261205_DAILY_USAGE_by_SIM.xlsx",
+        "2026-12-05",
+        [("8988234000001234567", 1_073_741_824)],  # 1 GB
+    )
+    _create_monthly_cmp_file_dated(
+        raw_dir / "report_202612_MONTHLY_USAGE_by_SIM.xlsx",
+        "2026-12-05",
+        [
+            ("8988234000001234567", 5_368_709_120),  # 5 GB cumulative
+            ("8988234000001234568", 1_073_741_824),
+        ],
+    )
+
+    summary = collect_iot_summary(raw_dir, "2026-12-05", mapping_file)
+    assert summary is not None
+    assert summary.top_periodic[0] == ("SITE-A", 5.0)
+    assert summary.periodic_range_str == "01-05 (Month to Date)"
+
+
+def test_iot_summary_month_only_monthly_falls_back(tmp_path: Path):
+    """A real month-only export (one 'YYYY-MM' per row) has no cutoff; Daily fallback runs."""
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+
+    mapping_file = tmp_path / "iccid_mapping.xlsx"
+    _create_iccid_mapping_file(mapping_file, [("8988234000001234567", "SITE-A")])
+
+    _create_daily_cmp_file(
+        raw_dir / "report_20261205_DAILY_USAGE_by_SIM.xlsx",
+        "2026-12-05",
+        [("8988234000001234567", 1_073_741_824)],  # 1 GB
+    )
+    # Filename dated later, but sheet is month-only with no in-sheet cutoff.
+    _create_month_only_monthly_file(
+        raw_dir / "report_20261231_MONTHLY_USAGE_by_SIM.xlsx",
+        [("8988234000001234567", 77_000_000_000)],
+    )
+
+    summary = collect_iot_summary(raw_dir, "2026-12-05", mapping_file)
+    assert summary is not None
+    assert summary.top_periodic == [("SITE-A", 1.0)]
+    assert summary.periodic_range_str == "01-05 (Month to Date)"
+
+
+def test_iot_summary_corrupt_monthly_falls_back(tmp_path: Path):
+    """A corrupt/unreadable monthly candidate is skipped so Daily fallback runs."""
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+
+    mapping_file = tmp_path / "iccid_mapping.xlsx"
+    _create_iccid_mapping_file(mapping_file, [("8988234000001234567", "SITE-A")])
+
+    _create_daily_cmp_file(
+        raw_dir / "report_20261205_DAILY_USAGE_by_SIM.xlsx",
+        "2026-12-05",
+        [("8988234000001234567", 1_073_741_824)],  # 1 GB
+    )
+    # Not a real workbook: load_workbook raises, candidate must be skipped.
+    (raw_dir / "report_202612_MONTHLY_USAGE_by_SIM.xlsx").write_text("not an excel file")
+
+    summary = collect_iot_summary(raw_dir, "2026-12-05", mapping_file)
+    assert summary is not None
+    assert summary.top_periodic == [("SITE-A", 1.0)]
 
 
 def test_load_iccid_mapping(tmp_path: Path):

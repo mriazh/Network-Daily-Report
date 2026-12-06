@@ -9,6 +9,7 @@ import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import requests
@@ -128,29 +129,105 @@ def parse_cmp_raw_excel(
     return record_date, site_usage
 
 
+def _normalise_iso_date(value: str) -> str:
+    """Convert a CMP date cell to a strict ISO YYYY-MM-DD; '' when not a real calendar date.
+
+    Accepts only a full, unambiguous day. A month-only label ('2026-12') carries no
+    cutoff and returns '', so it can never masquerade as a proven period end.
+    """
+    value = value.strip()
+    candidate = ""
+    if len(value) == 8 and value.isdigit():
+        candidate = f"{value[:4]}-{value[4:6]}-{value[6:8]}"
+    elif len(value) >= 10 and value[4] == "-" and value[7] == "-":
+        candidate = value[:10]
+    if not candidate:
+        return ""
+    try:
+        datetime.strptime(candidate, "%Y-%m-%d")
+    except ValueError:
+        return ""
+    return candidate
+
+
+def _read_monthly_cutoff(
+    raw_excel_path: Path, mapping: dict[str, str]
+) -> tuple[str, dict[str, float]]:
+    """Parse a Monthly export in one pass, returning (proven_cutoff_iso, site -> bytes).
+
+    A cutoff is proven only when every usage row carries the same valid full date; that
+    single repeated date is the export's explicit period end. Month-only labels, invalid
+    calendar dates, or inconsistent row dates yield '' (no proof) so the caller falls
+    back to dailies. Raises on an unreadable/corrupt workbook so the caller skips it.
+    """
+    wb = load_workbook(raw_excel_path, data_only=True)
+    ws = wb.active
+    site_usage: dict[str, float] = {}
+    cutoff = ""
+    cutoff_consistent = True
+    for r in range(2, ws.max_row + 1):
+        raw_date = ws.cell(r, 1).value
+        iso = _normalise_iso_date(str(raw_date).strip()) if raw_date else ""
+        if not iso:
+            cutoff_consistent = False
+        elif not cutoff:
+            cutoff = iso
+        elif iso != cutoff:
+            cutoff_consistent = False
+
+        iccid = str(ws.cell(r, 2).value or "").strip()
+        usage_bytes = ws.cell(r, 3).value or 0
+        try:
+            val = float(usage_bytes)
+        except (ValueError, TypeError):
+            val = 0.0
+        loc = mapping.get(iccid, f"UNKNOWN_{iccid[-4:]}")
+        site_usage[loc] = site_usage.get(loc, 0.0) + val
+    wb.close()
+    return (cutoff if cutoff_consistent else ""), site_usage
+
+
+def _select_monthly_file(
+    raw_dir: Path, month_prefix: str, target_date_iso: str, mapping: dict[str, str]
+) -> tuple[str, dict[str, float]]:
+    """Return (cutoff_iso, site -> bytes) from the monthly export with a proven cutoff.
+
+    Only an explicit, consistent in-sheet cutoff is trusted; the filename/download date
+    is never used as proof, so a real month-only export (one 'YYYY-MM' label per row, no
+    day) is rejected and Daily fallback runs. The cutoff must fall in the target month on
+    or before the target date. Corrupt/unreadable candidates are skipped. Among eligible
+    files the latest cutoff wins.
+    """
+    eligible: list[tuple[str, dict[str, float]]] = []
+    for f in _raw_files(raw_dir, "*MONTHLY_USAGE_by_SIM.xlsx"):
+        try:
+            cutoff, usage = _read_monthly_cutoff(f, mapping)
+        except Exception as exc:  # corrupt/unreadable workbook: skip, keep Daily fallback
+            logger.warning("Skipping unreadable monthly CMP file %s: %s", f.name, exc)
+            continue
+        if not cutoff:
+            logger.warning(
+                "Rejecting monthly CMP file without explicit cutoff metadata: %s", f.name
+            )
+            continue
+        if cutoff[:7] != month_prefix or cutoff > target_date_iso:
+            logger.warning(
+                "Rejecting monthly CMP file with out-of-range cutoff %s: %s", cutoff, f.name
+            )
+            continue
+        eligible.append((cutoff, usage))
+    if not eligible:
+        return "", {}
+    cutoff, usage = max(eligible, key=lambda cu: cu[0])
+    return cutoff, usage
+
+
 def _raw_files(raw_dir: Path, suffix_pattern: str) -> list[Path]:
     """CMP exports sit either flat in raw_dir or inside a per-date subdirectory (raw/{YYYYMMDD}/).
 
     '**/' already covers both, so a single recursive glob is enough.
     """
     return sorted(raw_dir.glob(f"**/{suffix_pattern}"), key=lambda f: (f.name, str(f)))
-
-
-def _find_latest_file(
-    raw_dir: Path, pattern: str, target_date_iso: str | None = None
-) -> Path | None:
-    """Find the latest matching file (flat or in a date subdirectory), optionally filtered by target date."""
-    files = _raw_files(raw_dir, pattern)
-    if not files:
-        return None
-    if target_date_iso:
-        date_compact = target_date_iso.replace("-", "")
-        # Prefer file with target date in name
-        for f in files:
-            if date_compact in f.name:
-                return f
-    # Return the latest file
-    return files[-1]
 
 
 def find_dashboard_image(dirs: list[Path | None], date_compact: str) -> Path | None:
@@ -473,15 +550,15 @@ def collect_iot_summary(
     month_prefix = target_date_iso[:7]  # YYYY-MM
 
     # --- 1. Try to load Monthly file for MTD grand total and top_periodic ---
-    monthly_file = _find_latest_file(raw_dir, "*MONTHLY_USAGE_by_SIM.xlsx", target_date_iso)
-    monthly_site_bytes: dict[str, float] = {}
-    monthly_record_date = ""
-
-    if monthly_file and monthly_file.exists():
-        logger.info("Using Monthly CMP file: %s", monthly_file.name)
-        monthly_record_date, monthly_site_bytes = parse_cmp_raw_excel(monthly_file, mapping)
+    # Only an explicit, consistent in-sheet cutoff is trusted; a real month-only
+    # export (one 'YYYY-MM' label per row) has no proven cutoff, so Daily fallback runs.
+    monthly_end_date, monthly_site_bytes = _select_monthly_file(
+        raw_dir, month_prefix, target_date_iso, mapping
+    )
+    if monthly_end_date:
+        logger.info("Using Monthly CMP file with proven cutoff %s", monthly_end_date)
     else:
-        logger.info("Monthly CMP file not found, will fall back to daily accumulation")
+        logger.info("No eligible Monthly CMP file, will fall back to daily accumulation")
 
     # --- 2. Load Daily files for active_sessions and top_daily ---
     daily_site_bytes: dict[str, float] = {}
@@ -514,15 +591,9 @@ def collect_iot_summary(
     if monthly_site_bytes:
         # Use monthly file data (already MTD cumulative)
         cumulative_site_bytes = monthly_site_bytes
-        # Period string from monthly file record date
-        if monthly_record_date:
-            start_day = "01"
-            end_day = (
-                monthly_record_date[8:10]
-                if len(monthly_record_date) >= 10
-                else target_date_iso[8:10]
-            )
-            period_str = f"{start_day}-{end_day} (Month to Date)"
+        # Period string from the proven monthly cutoff.
+        if monthly_end_date:
+            period_str = f"01-{monthly_end_date[8:10]} (Month to Date)"
         else:
             period_str = f"01-{target_date_iso[8:10]} (Month to Date)"
     else:
