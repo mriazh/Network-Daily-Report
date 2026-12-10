@@ -418,16 +418,21 @@ def run_daily_pipeline(
     file_handler.setFormatter(
         logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     )
-    logger.addHandler(file_handler)
-
-    logger.info("Starting daily pipeline for %s (Day %d)", date_str, day_num)
-
-    start_time = time.time()
-    notifier = GowaNotifier(cfg.gowa) if send_wa else None
-    if notifier is not None:
-        notifier.send_start(date_str, test_mode=test_mode)
+    # Attach to the "network_report" parent logger so records from child
+    # collector loggers also reach this dated file.
+    pipeline_logger = logging.getLogger("network_report")
+    pipeline_logger.addHandler(file_handler)
 
     try:
+        notifier = None
+        logger.info("Starting daily pipeline for %s (Day %d)", date_str, day_num)
+
+        start_time = time.time()
+        if send_wa:
+            notifier = GowaNotifier(cfg.gowa)
+        if notifier is not None:
+            notifier.send_start(date_str, test_mode=test_mode)
+
         # Pre-archive raw data files from sources into local output/raw/
         _archive_raw_artifacts(
             cfg=cfg,
@@ -1041,6 +1046,12 @@ def run_daily_pipeline(
         if notifier is not None:
             notifier.send_failed(date_str, str(exc), test_mode=test_mode)
         raise
+    finally:
+        pipeline_logger.removeHandler(file_handler)
+        try:
+            file_handler.close()
+        except Exception:
+            pass
 
     return {
         "excel_path": str(output_path) if excel_ok else None,

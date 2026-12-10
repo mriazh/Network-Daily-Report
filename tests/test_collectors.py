@@ -2,6 +2,7 @@
 
 import base64
 import builtins
+import logging
 import subprocess
 from pathlib import Path
 
@@ -1757,3 +1758,68 @@ def test_wag_formatter_live_header():
     from network_report.writers.wag_formatter import format_whatsapp_report
     msg = format_whatsapp_report(payload)
     assert "*D. 📶 AP Huawei (Live - Data 14.00 WIB Kosong)*" in msg
+
+
+# --- Dashboard OCR diagnostics (missing / empty / unparseable Total Usage) ---
+
+
+def test_extract_dashboard_metrics_missing_image_warns(caplog):
+    """A missing screenshot returns (None, None) and logs a safe warning."""
+    from network_report.collectors import iot_m2m
+
+    with caplog.at_level(logging.WARNING):
+        result = iot_m2m.extract_dashboard_metrics(None)
+    assert result == (None, None)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("Dashboard screenshot missing" in w for w in warnings)
+
+
+def test_extract_dashboard_metrics_missing_image_path_warns(tmp_path, caplog):
+    """A nonexistent screenshot path also warns and returns (None, None)."""
+    from network_report.collectors import iot_m2m
+
+    missing = tmp_path / "dashboard_20990101.png"
+    with caplog.at_level(logging.WARNING):
+        result = iot_m2m.extract_dashboard_metrics(missing)
+    assert result == (None, None)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("Dashboard screenshot missing" in w for w in warnings)
+
+
+def test_extract_dashboard_metrics_empty_ocr_warns(monkeypatch, tmp_path, caplog):
+    """An existing screenshot whose OCR yields no text warns and returns (None, None)."""
+    from network_report.collectors import iot_m2m
+
+    img = tmp_path / "dashboard_20261210.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n")
+    monkeypatch.setattr(iot_m2m, "_read_image_text", lambda _p: "")
+    with caplog.at_level(logging.WARNING):
+        result = iot_m2m.extract_dashboard_metrics(img)
+    assert result == (None, None)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("OCR produced no text" in w for w in warnings)
+
+
+def test_extract_dashboard_metrics_unparseable_total_usage_warns(monkeypatch, tmp_path, caplog):
+    """Text without a Total Usage value warns, returns (None, None), and never logs the OCR text."""
+    from network_report.collectors import iot_m2m
+
+    img = tmp_path / "dashboard_20261210.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n")
+    monkeypatch.setattr(iot_m2m, "_read_image_text", lambda _p: "unparseable dashboard text")
+    with caplog.at_level(logging.WARNING):
+        result = iot_m2m.extract_dashboard_metrics(img)
+    assert result == (None, None)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("Total Usage could not be parsed" in w for w in warnings)
+    assert not any("unparseable dashboard text" in w for w in warnings)
+
+
+def test_extract_dashboard_metrics_valid_total_usage_144_78(monkeypatch, tmp_path):
+    """A readable Total Usage OCR still yields the numeric value (144.78 GB)."""
+    from network_report.collectors import iot_m2m
+
+    img = tmp_path / "dashboard_20261210.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n")
+    monkeypatch.setattr(iot_m2m, "_read_image_text", lambda _p: "Total Usage\n144.78 GB")
+    assert iot_m2m.extract_dashboard_metrics(img) == (144.78, None)

@@ -1,7 +1,10 @@
 """Unit tests for pipeline raw-artifact archiving."""
 
+import logging
 from pathlib import Path
 from unittest.mock import MagicMock
+
+import pytest
 
 from network_report.config import AppConfig, CmpSettings
 from network_report.collectors.netcare_mrtg import MrtgSample
@@ -389,3 +392,62 @@ def test_deferred_retry_skipped_when_flag_off(monkeypatch, tmp_path):
 
     recorder.send_pipeline_delayed.assert_not_called()
     assert call_count == 1
+
+
+def test_child_collector_log_reaches_dated_pipeline_log(monkeypatch, tmp_path):
+    """Child collector logs reach the dated pipeline log; handler is cleaned up."""
+    import network_report.pipeline as pipeline
+
+    cfg = _base_cfg(tmp_path)
+    cfg.mrtg.enabled = False
+    cfg.netcare.enabled = False
+
+    marker = "PIPELINE_CHILD_LOG"
+
+    def fake_collect_nexthop_ping():
+        logging.getLogger("network_report.collectors.nexthop_ping").info(marker)
+        return []
+
+    _stub_collectors(monkeypatch, pipeline)
+    monkeypatch.setattr(pipeline, "load_config", lambda: cfg)
+    monkeypatch.setattr(pipeline, "collect_nexthop_ping", fake_collect_nexthop_ping)
+    monkeypatch.setattr(pipeline, "_archive_raw_artifacts", lambda **kw: None)
+    monkeypatch.setattr(pipeline, "_build_mrtg_payload", lambda *a, **k: {})
+    monkeypatch.setattr(logging.getLogger("network_report"), "level", logging.INFO)
+
+    pipeline.run_daily_pipeline(date_input="2026-12-10")
+
+    log_file = cfg.output_root / "logs" / "pipeline_20261210.log"
+    assert log_file.exists()
+    content = log_file.read_text(encoding="utf-8")
+    assert content.count(marker) == 1
+
+    parent_handlers = logging.getLogger("network_report").handlers
+    assert not any(isinstance(h, logging.FileHandler) for h in parent_handlers)
+
+    pipeline.run_daily_pipeline(date_input="2026-12-10")
+    content = log_file.read_text(encoding="utf-8")
+    assert content.count(marker) == 2
+
+
+def test_pipeline_handler_cleaned_up_when_notifier_setup_raises(monkeypatch, tmp_path):
+    """GowaNotifier construction failure still removes the dated file handler."""
+    import network_report.pipeline as pipeline
+
+    cfg = _base_cfg(tmp_path)
+    cfg.mrtg.enabled = False
+    cfg.netcare.enabled = False
+
+    def boom(settings):
+        raise RuntimeError("notifier boom")
+
+    _stub_collectors(monkeypatch, pipeline)
+    monkeypatch.setattr(pipeline, "load_config", lambda: cfg)
+    monkeypatch.setattr(pipeline, "GowaNotifier", boom)
+    monkeypatch.setattr(pipeline, "_archive_raw_artifacts", lambda **kw: None)
+
+    with pytest.raises(RuntimeError, match="notifier boom"):
+        pipeline.run_daily_pipeline(date_input="2026-12-10", send_wa=True)
+
+    parent_handlers = logging.getLogger("network_report").handlers
+    assert not any(isinstance(h, logging.FileHandler) for h in parent_handlers)

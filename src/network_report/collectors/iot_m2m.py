@@ -417,7 +417,7 @@ def _read_image_text_gemini(image_path: Path) -> str:
             if metrics_text.strip():
                 logger.info("Gemini OCR succeeded with model %s", model)
                 return metrics_text
-            logger.info("Gemini OCR model %s returned unparsable text: %s", model, text[:100])
+            logger.info("Gemini OCR model %s returned unparsable text", model)
         else:
             logger.info("Gemini OCR model %s returned no text", model)
 
@@ -489,17 +489,24 @@ def extract_dashboard_metrics(image_path: Path | str | None) -> tuple[float | No
     caller keeps the calculated CMP values.
     """
     image = Path(image_path) if image_path else None
-    if image is None or not image.exists():
+    if image is None:
+        logger.warning("Dashboard screenshot missing")
+        return None, None
+    if not image.exists():
+        logger.warning("Dashboard screenshot missing: %s", image)
         return None, None
 
     text = _read_image_text(image)
     if not text.strip():
+        logger.warning("Dashboard screenshot found but OCR produced no text: %s", image.name)
         return None, None
 
     total_gb: float | None = None
     hit = _match_after_label(text, _TOTAL_USAGE_LABEL, r"(\d[\d.,/]*)\s*(TB|GB|MB)")
-    if hit:
-        total_gb = round(_parse_decimal(hit.group(1)) * _GB_FACTORS[hit.group(2).upper()], 2)
+    if not hit:
+        logger.warning("Total Usage could not be parsed from dashboard screenshot: %s", image.name)
+        return None, None
+    total_gb = round(_parse_decimal(hit.group(1)) * _GB_FACTORS[hit.group(2).upper()], 2)
 
     sessions: int | None = None
     for label in _SESSION_LABELS:
@@ -618,6 +625,8 @@ def collect_iot_summary(
         else [raw_dir / date_compact, raw_dir / "images"]
     )
     dashboard_image = find_dashboard_image(search_dirs, date_compact)
+    if dashboard_image is not None:
+        logger.info("Using dashboard screenshot %s", dashboard_image.name)
     dash_total_gb, dash_sessions = extract_dashboard_metrics(dashboard_image)
     if dash_sessions is not None:
         target_sessions = dash_sessions
