@@ -7,6 +7,7 @@ import json
 import logging
 import sys
 from pathlib import Path
+from datetime import datetime, timedelta
 
 from .collectors.mrtg import evaluate_circuit, load_indibiz_daily_max
 from .collectors.nexthop_ping import collect_nexthop_ping
@@ -199,7 +200,9 @@ def main(argv: list[str] | None = None) -> int:
         default="today",
         help="Target date to sample (YYYY-MM-DD, 'today', or 'yesterday')",
     )
-    ap_sampler_parser.add_argument("--send-wa", action="store_true", help="Send WhatsApp notice via GOWA")
+    ap_sampler_parser.add_argument(
+        "--send-wa", action="store_true", help="Send WhatsApp notice via GOWA"
+    )
     ap_sampler_parser.add_argument(
         "--test", action="store_true", help="Include test banner in WhatsApp notification"
     )
@@ -208,6 +211,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         default=False,
         help="Force re-sampling even if 14:00 snapshot already exists",
+    )
+    ap_sampler_parser.add_argument(
+        "--allow-early",
+        action="store_true",
+        default=False,
+        help="Allow sampling before 14:00 WIB (explicit override for boot/recovery)",
     )
 
     args = parser.parse_args(argv)
@@ -280,7 +289,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if ok else 1
 
     elif args.command == "backfill-cmp":
-        from datetime import datetime, timedelta
         from .collectors.cmp_crawler import run_cmp_crawler
 
         try:
@@ -344,7 +352,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     elif args.command == "sample-ap":
-        from datetime import datetime, timedelta
         from .collectors.huawei_ap import collect_huawei_ap_data
         from .collectors.huawei_nce import NceCollector
 
@@ -362,6 +369,19 @@ def main(argv: list[str] | None = None) -> int:
         date_compact = target_dt.strftime("%Y%m%d")
 
         print(f"Executing 14:00 WIB Peak Hour AP Sampler for: {date_iso}...")
+
+        # Boot/recovery guard: never sample before 14:00 WIB unless the operator
+        # explicitly overrides with --force or --allow-early.
+        if not (args.force or args.allow_early) and datetime.now().hour < 14:
+            logger.info(
+                "Refusing AP sampler run before 14:00 WIB (%s). Use --allow-early for boot/recovery.",
+                datetime.now().isoformat(timespec="seconds"),
+            )
+            print(
+                f"Refusing AP sampler run before 14:00 WIB ({datetime.now().strftime('%Y-%m-%d %H:%M')}); "
+                "use --allow-early for boot/recovery."
+            )
+            return 0
 
         # Idempotency guard: skip re-crawling if 14:00 snapshot already exists
         marker_path = cfg.output_raw_root / "huawei_ap" / date_compact / "snapshot_1400.json"
@@ -385,6 +405,7 @@ def main(argv: list[str] | None = None) -> int:
             notifier.send_ap_sample_started(date_str, test_mode=args.test)
 
         import time
+
         start_time = time.time()
         error_msg = None
 
@@ -425,7 +446,9 @@ def main(argv: list[str] | None = None) -> int:
             marker_path = cfg.output_raw_root / "huawei_ap" / date_compact / "snapshot_1400.json"
             marker_path.parent.mkdir(parents=True, exist_ok=True)
             marker_path.write_text(
-                json.dumps({"sampled_at": datetime.now().isoformat(), "source": "14:00 WIB"}, indent=2),
+                json.dumps(
+                    {"sampled_at": datetime.now().isoformat(), "source": "14:00 WIB"}, indent=2
+                ),
                 encoding="utf-8",
             )
 
@@ -446,14 +469,20 @@ def main(argv: list[str] | None = None) -> int:
 
             if notifier is not None:
                 notifier.send_ap_sample_success(
-                    date_str, normal, fault, users, duration,
+                    date_str,
+                    normal,
+                    fault,
+                    users,
+                    duration,
                     test_mode=args.test,
                     indoor_ok=indoor_ok,
                     outdoor_ok=outdoor_ok,
                     fault_names=fault_names,
                 )
 
-            print(f"AP Sampler completed: {normal} normal, {fault} fault, {users} users in {duration:.1f}s")
+            print(
+                f"AP Sampler completed: {normal} normal, {fault} fault, {users} users in {duration:.1f}s"
+            )
             return 0
 
         except Exception as exc:

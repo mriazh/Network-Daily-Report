@@ -34,9 +34,15 @@ def test_timer_does_not_require_service_as_dependency() -> None:
     assert "Requires=network-daily-report-ap-sampler.service" not in _unit_text()
 
 
-def test_timer_persistent_catchup_disabled() -> None:
+def test_timer_persistent_catchup_enabled() -> None:
+    """Persistent=true lets the timer catch up a missed 14:00 WIB run.
+
+    The CLI still refuses to sample before 14:00 WIB and skips when a valid
+    snapshot already exists, so catch-up only writes a fresh snapshot when
+    none exists for today.
+    """
     section = _section(_unit_text(), "Timer")
-    assert section.get("Persistent", "false").lower() == "false"
+    assert section.get("Persistent", "false").lower() == "true"
 
 
 def test_timer_still_schedules_1400_wib() -> None:

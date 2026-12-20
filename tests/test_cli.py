@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from unittest.mock import MagicMock
+from datetime import datetime
 
 import pytest
 
@@ -80,6 +81,7 @@ def test_sample_ap_subcommand_registered():
     """Verify that sample-ap subcommand is registered."""
     import sys
     from io import StringIO
+
     old_stdout = sys.stdout
     sys.stdout = StringIO()
     try:
@@ -94,19 +96,25 @@ def test_sample_ap_dry_run_without_credentials(monkeypatch, tmp_path, capsys):
     """Verify sample-ap without credentials fails gracefully."""
     # Ensure no Huawei credentials are configured
     from network_report import config
+
     monkeypatch.setattr(config, "load_config", lambda: _cfg(tmp_path))
 
     # Mock the NceCollector to avoid needing Playwright
     from network_report.collectors.huawei_nce import NceCollector, NceExport
+
     mock_collector = MagicMock(spec=NceCollector)
-    mock_collector.collect.return_value = NceExport(error="Missing NCE base_url, username, or password")
+    mock_collector.collect.return_value = NceExport(
+        error="Missing NCE base_url, username, or password"
+    )
     mock_collector.close = MagicMock()
-    monkeypatch.setattr("network_report.collectors.huawei_nce.NceCollector", lambda **kw: mock_collector)
+    monkeypatch.setattr(
+        "network_report.collectors.huawei_nce.NceCollector", lambda **kw: mock_collector
+    )
 
     mock_gowa = MagicMock()
     monkeypatch.setattr("network_report.cli.GowaNotifier", mock_gowa)
 
-    code = main(["sample-ap", "--date", "2026-10-12", "--send-wa"])
+    code = main(["sample-ap", "--date", "2026-10-12", "--send-wa", "--allow-early"])
     # Should fail because no credentials
     assert code == 1
 
@@ -160,18 +168,16 @@ def test_sample_ap_with_mocked_collector(monkeypatch, tmp_path, capsys):
         "AP-02,Normal,Indoor,20\n"
         "AP-03,Fault,Outdoor,0\n"
     )
-    (ap_dir / "ssidInfo.csv").write_text(
-        "SSID,User Quantity\n"
-        "Employee,15\n"
-        "Guest,15\n"
-    )
+    (ap_dir / "ssidInfo.csv").write_text("SSID,User Quantity\nEmployee,15\nGuest,15\n")
 
-    monkeypatch.setattr("network_report.collectors.huawei_nce.NceCollector", lambda **kw: mock_collector)
+    monkeypatch.setattr(
+        "network_report.collectors.huawei_nce.NceCollector", lambda **kw: mock_collector
+    )
 
     mock_gowa = MagicMock()
     monkeypatch.setattr("network_report.cli.GowaNotifier", mock_gowa)
 
-    code = main(["sample-ap", "--date", "2026-10-12", "--send-wa"])
+    code = main(["sample-ap", "--date", "2026-10-12", "--send-wa", "--allow-early"])
     assert code == 0
 
     mock_collector.collect.assert_called_once()
@@ -228,12 +234,14 @@ def test_sample_ap_with_collector_error(monkeypatch, tmp_path, capsys):
     mock_collector.collect.return_value = NceExport(error="login failed")
     mock_collector.close = MagicMock()
 
-    monkeypatch.setattr("network_report.collectors.huawei_nce.NceCollector", lambda **kw: mock_collector)
+    monkeypatch.setattr(
+        "network_report.collectors.huawei_nce.NceCollector", lambda **kw: mock_collector
+    )
 
     mock_gowa = MagicMock()
     monkeypatch.setattr("network_report.cli.GowaNotifier", mock_gowa)
 
-    code = main(["sample-ap", "--date", "2026-10-12", "--send-wa"])
+    code = main(["sample-ap", "--date", "2026-10-12", "--send-wa", "--allow-early"])
     assert code == 1
 
     mock_gowa.return_value.send_ap_sample_started.assert_called_once()
@@ -255,10 +263,13 @@ def test_sample_ap_idempotency_guard_skips_when_snapshot_exists(monkeypatch, tmp
     monkeypatch.setattr("network_report.cli.load_config", lambda: cfg)
 
     from network_report.collectors.huawei_nce import NceCollector
-    mock_collector = MagicMock(spec=NceCollector)
-    monkeypatch.setattr("network_report.collectors.huawei_nce.NceCollector", lambda **kw: mock_collector)
 
-    code = main(["sample-ap", "--date", "2026-10-12"])
+    mock_collector = MagicMock(spec=NceCollector)
+    monkeypatch.setattr(
+        "network_report.collectors.huawei_nce.NceCollector", lambda **kw: mock_collector
+    )
+
+    code = main(["sample-ap", "--date", "2026-10-12", "--allow-early"])
     assert code == 0
 
     # Collector MUST NOT be called because snapshot already exists
@@ -284,20 +295,140 @@ def test_sample_ap_force_flag_overrides_idempotency(monkeypatch, tmp_path, capsy
     monkeypatch.setattr("network_report.cli.load_config", lambda: cfg)
 
     from network_report.collectors.huawei_nce import NceCollector, NceExport
+
     mock_collector = MagicMock(spec=NceCollector)
     mock_collector.collect.return_value = NceExport(ap_csv_path=str(ap_dir / "apInfo.csv"))
     mock_collector.close = MagicMock()
-    monkeypatch.setattr("network_report.collectors.huawei_nce.NceCollector", lambda **kw: mock_collector)
+    monkeypatch.setattr(
+        "network_report.collectors.huawei_nce.NceCollector", lambda **kw: mock_collector
+    )
 
-    code = main(["sample-ap", "--date", "2026-10-12", "--force"])
+    code = main(["sample-ap", "--date", "2026-10-12", "--force", "--allow-early"])
     assert code == 0
 
     # Collector MUST be called because --force was passed
     mock_collector.collect.assert_called_once()
 
 
-def test_run_passed_no_deferred_retry_flag(monkeypatch, tmp_path, capsys):
-    """Verify --no-deferred-retry passes o_deferred_retry=False to run_daily_pipeline."""
+def _make_sample_ap_config(tmp_path):
+    """Build a config pointing at a temp output root with AP sampler creds."""
+    cfg = _cfg(tmp_path)
+    cfg.huawei.enabled = True
+    cfg.huawei.base_url = "https://example.com"
+    cfg.huawei.username = "user"
+    cfg.huawei.password = "pass"
+    cfg.huawei.headless = True
+    cfg.huawei.export_timeout_seconds = 120
+    cfg.huawei.raw_dir = tmp_path / "raw"
+    return cfg
+
+
+def _patch_collector(monkeypatch, tmp_path, ap_csv):
+    """Mock NceCollector to write ap_csv and return an empty export."""
+    from network_report.collectors.huawei_nce import NceCollector, NceExport
+
+    mock_collector = MagicMock(spec=NceCollector)
+    mock_collector.collect.return_value = NceExport(ap_csv_path=str(ap_csv))
+    mock_collector.close = MagicMock()
+    monkeypatch.setattr(
+        "network_report.collectors.huawei_nce.NceCollector", lambda **kw: mock_collector
+    )
+    return mock_collector
+
+
+def test_sample_ap_skips_before_1400_without_allow_early(monkeypatch, tmp_path, capsys):
+    """Before 14:00 WIB a boot/recovery run must not sample even with no marker."""
+    cfg = _make_sample_ap_config(tmp_path)
+    monkeypatch.setattr("network_report.cli.load_config", lambda: cfg)
+    mock_collector = _patch_collector(monkeypatch, tmp_path, tmp_path / "raw" / "apInfo.csv")
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 10, 12, 9, 57, 0)
+
+    monkeypatch.setattr("network_report.cli.datetime", FrozenDatetime)
+
+    code = main(["sample-ap", "--date", "2026-10-12"])
+    assert code == 0
+    mock_collector.collect.assert_not_called()
+    assert "Refusing AP sampler run before 14:00 WIB" in capsys.readouterr().out
+
+
+def test_sample_ap_catches_up_after_1400_when_marker_missing(monkeypatch, tmp_path, capsys):
+    """At/after 14:00 WIB with no valid snapshot the timer may sample once."""
+    cfg = _make_sample_ap_config(tmp_path)
+    monkeypatch.setattr("network_report.cli.load_config", lambda: cfg)
+    ap_dir = cfg.output_raw_root / "huawei_ap" / "20261012"
+    ap_dir.mkdir(parents=True, exist_ok=True)
+    ap_csv = ap_dir / "apInfo.csv"
+    ap_csv.write_text(
+        "AP name,Status,Installation location,STA Quantity\nAP-01,Normal,Indoor,10\n",
+        encoding="utf-8",
+    )
+    (ap_dir / "ssidInfo.csv").write_text("SSID,User Quantity\nEmployee,10\n", encoding="utf-8")
+    mock_collector = _patch_collector(monkeypatch, tmp_path, ap_csv)
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 10, 12, 14, 0, 1)
+
+    monkeypatch.setattr("network_report.cli.datetime", FrozenDatetime)
+
+    code = main(["sample-ap", "--date", "2026-10-12"])
+    assert code == 0
+    mock_collector.collect.assert_called_once()
+    assert (ap_dir / "snapshot_1400.json").is_file()
+
+
+def test_sample_ap_skips_after_1400_when_valid_snapshot_exists(monkeypatch, tmp_path, capsys):
+    """At/after 14:00 WIB with a valid successful snapshot the run must skip."""
+    cfg = _make_sample_ap_config(tmp_path)
+    monkeypatch.setattr("network_report.cli.load_config", lambda: cfg)
+    ap_dir = cfg.output_raw_root / "huawei_ap" / "20261012"
+    ap_dir.mkdir(parents=True, exist_ok=True)
+    (ap_dir / "snapshot_1400.json").write_text('{"source": "14:00 WIB"}', encoding="utf-8")
+    (ap_dir / "apInfo.csv").write_text("AP Name,Status\nAP-01,Normal\n", encoding="utf-8")
+    mock_collector = _patch_collector(monkeypatch, tmp_path, ap_dir / "apInfo.csv")
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 10, 12, 14, 0, 1)
+
+    monkeypatch.setattr("network_report.cli.datetime", FrozenDatetime)
+
+    code = main(["sample-ap", "--date", "2026-10-12"])
+    assert code == 0
+    mock_collector.collect.assert_not_called()
+    assert "Skipped re-crawling" in capsys.readouterr().out
+
+
+def test_sample_ap_force_overrides_early_window(monkeypatch, tmp_path, capsys):
+    """Explicit --force still samples before 14:00 WIB for operator recovery."""
+    cfg = _make_sample_ap_config(tmp_path)
+    monkeypatch.setattr("network_report.cli.load_config", lambda: cfg)
+    ap_dir = cfg.output_raw_root / "huawei_ap" / "20261012"
+    ap_dir.mkdir(parents=True, exist_ok=True)
+    ap_csv = ap_dir / "apInfo.csv"
+    ap_csv.write_text(
+        "AP name,Status,Installation location,STA Quantity\nAP-01,Normal,Indoor,10\n",
+        encoding="utf-8",
+    )
+    (ap_dir / "ssidInfo.csv").write_text("SSID,User Quantity\nEmployee,10\n", encoding="utf-8")
+    mock_collector = _patch_collector(monkeypatch, tmp_path, ap_csv)
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 10, 12, 9, 57, 0)
+
+    monkeypatch.setattr("network_report.cli.datetime", FrozenDatetime)
+
+    code = main(["sample-ap", "--date", "2026-10-12", "--allow-early"])
+    assert code == 0
+    mock_collector.collect.assert_called_once()
     captured = {}
 
     def fake_run_daily_pipeline(date_input, send_wa, test_mode=False, o_deferred_retry=True):

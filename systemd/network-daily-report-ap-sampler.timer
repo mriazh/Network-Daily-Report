@@ -4,7 +4,11 @@ Description=Trigger Huawei AP Peak Hour Sampler daily at 14:00 WIB
 [Timer]
 OnCalendar=*-*-* 14:00:00
 Timezone=Asia/Jakarta
-Persistent=false
+# Persistent=true catches up a missed 14:00 WIB run when the machine was off,
+# but the CLI refuses to sample before 14:00 WIB and skips when a valid
+# 14:00 snapshot already exists, so catch-up cannot write an early/bad snapshot.
+# Requires= must stay absent: it would start the service at boot.
+Persistent=true
 RandomizedDelaySec=0
 
 [Install]
