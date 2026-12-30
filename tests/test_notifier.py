@@ -158,3 +158,68 @@ def _cfg(tmp_path):
     cfg.output_root = tmp_path
     cfg.output_raw_root = tmp_path / "raw"
     return cfg
+
+
+def _notifier(**kwargs) -> GowaNotifier:
+    creds = {"username": "test-user", "password": "test-pass"}
+    creds.update(kwargs.pop("creds", {}))
+    return GowaNotifier(
+        GowaSettings(enabled=True, base_url="http://gw", group_jid="g@g.us", **creds, **kwargs)
+    )
+
+
+@pytest.fixture
+def captured(monkeypatch):
+    calls = []
+
+    def fake_post(url, **kwargs):
+        calls.append({"url": url, **kwargs})
+        raise requests_exc()
+
+    def requests_exc():
+        import requests
+
+        return requests.ConnectionError("boom")
+
+    monkeypatch.setattr("network_report.notifier.requests.post", fake_post)
+    return calls
+
+
+def test_send_message_uses_basic_auth_and_preserves_request(captured):
+    assert _notifier(device_id="dev1", timeout_seconds=7, tls_verify=True).send_message("hello") is False
+
+    call = captured[0]
+    assert call["url"] == "http://gw/send/message"
+    assert call["json"] == {"phone": "g@g.us", "message": "hello"}
+    assert call["headers"]["X-Device-Id"] == "dev1"
+    assert call["timeout"] == 7
+    assert call["verify"] is True
+    assert call["auth"] == ("test-user", "test-pass")
+
+
+def test_send_message_no_credentials_fails_closed(captured, monkeypatch):
+    monkeypatch.delenv("GOWA_AUTH_USERNAME", raising=False)
+    monkeypatch.delenv("GOWA_AUTH_PASSWORD", raising=False)
+    notifier = GowaNotifier(GowaSettings(enabled=True, base_url="http://gw", group_jid="g@g.us"))
+    assert notifier.send_message("hello") is False
+    assert captured == []
+
+
+def test_send_message_missing_username_fails_closed(monkeypatch, captured):
+    monkeypatch.setenv("GOWA_AUTH_PASSWORD", "pw")
+    notifier = _notifier(creds={"username": "", "password": ""})
+    assert notifier.send_message("hello") is False
+    assert captured == []
+
+
+def test_send_message_missing_password_fails_closed(monkeypatch, captured):
+    monkeypatch.setenv("GOWA_AUTH_USERNAME", "user")
+    notifier = _notifier(creds={"username": "user", "password": ""})
+    assert notifier.send_message("hello") is False
+    assert captured == []
+
+
+def test_disabled_does_not_attempt_request(captured):
+    notifier = GowaNotifier(GowaSettings(enabled=False, base_url="http://gw", group_jid="g@g.us"))
+    assert notifier.send_message("hello") is False
+    assert captured == []

@@ -50,6 +50,9 @@ class GowaNotifier:
         if not self.settings.base_url or not self.settings.group_jid:
             logger.warning("GOWA enabled but base_url or group_jid is missing.")
             return False
+        if not self.settings.username or not self.settings.password:
+            logger.error("GOWA enabled but GOWA_AUTH_USERNAME/GOWA_AUTH_PASSWORD is missing; not sending.")
+            return False
 
         url = f"{self.settings.base_url.rstrip('/')}/send/message"
         payload = {
@@ -65,6 +68,7 @@ class GowaNotifier:
                 url,
                 json=payload,
                 headers=headers,
+                auth=(self.settings.username, self.settings.password),
                 timeout=self.settings.timeout_seconds,
                 verify=self.settings.tls_verify,
             )

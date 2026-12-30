@@ -76,6 +76,9 @@ class GowaSettings(BaseModel):
     group_jid: str = Field(default="")
     timeout_seconds: int = Field(default=20)
     tls_verify: bool = Field(default=True)
+    # HTTP Basic Auth credentials for GOWA. Both are required when enabled.
+    username: str = Field(default="")
+    password: str = Field(default="")
 
 
 class CheckpointSettings(BaseModel):
@@ -267,6 +270,8 @@ def load_config() -> AppConfig:
         group_jid=os.getenv("GOWA_GROUP_JID", ""),
         timeout_seconds=int(os.getenv("GOWA_TIMEOUT_SECONDS", "20")),
         tls_verify=os.getenv("GOWA_TLS_VERIFY", "true").lower() in ("true", "1", "yes"),
+        username=os.getenv("GOWA_AUTH_USERNAME", ""),
+        password=os.getenv("GOWA_AUTH_PASSWORD", ""),
     )
     checkpoint = CheckpointSettings(
         enabled=os.getenv("CHECKPOINT_ENABLED", "false").lower() in ("true", "1", "yes"),
