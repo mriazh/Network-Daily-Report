@@ -231,19 +231,22 @@ def _raw_files(raw_dir: Path, suffix_pattern: str) -> list[Path]:
 
 
 def find_dashboard_image(dirs: list[Path | None], date_compact: str) -> Path | None:
-    """Locate the dashboard screenshot for a date, searching dirs in order."""
+    """Locate the dashboard screenshot for a date across all search dirs.
+
+    Returns the newest matching screenshot by mtime so a fresh capture from a
+    later successful run is not shadowed by an older same-date file in an
+    earlier directory.
+    """
+    hits = []
     for d in dirs:
         if not d or not d.exists():
             continue
-        all_hits = []
         for pattern in _DASHBOARD_PATTERNS:
             for ext in _DASHBOARD_EXTS:
-                all_hits.extend(d.glob(pattern.format(d=date_compact) + ext))
-        if all_hits:
-            # Sort by mtime descending so the most recent screenshot is picked!
-            newest = sorted(set(all_hits), key=lambda f: f.stat().st_mtime, reverse=True)[0]
-            return newest
-    return None
+                hits.extend(d.glob(pattern.format(d=date_compact) + ext))
+    if not hits:
+        return None
+    return max(set(hits), key=lambda f: f.stat().st_mtime)
 
 
 def _sibling_repo_dirs(repo_root: Path) -> list[Path]:

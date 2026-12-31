@@ -157,6 +157,35 @@ def _build_mrtg_payload(
     return mrtg_payload
 
 
+def _refresh_iot_summary(
+    cfg: AppConfig,
+    target_dt: datetime,
+    date_compact: str,
+    previous: IotDailySummary | None,
+) -> IotDailySummary | None:
+    """Recompute the IoT summary after a CMP crawler retry succeeded.
+
+    A retry can save a fresh dashboard screenshot, so the payload must not keep
+    the pre-run summary that may be built from an older same-date screenshot.
+    """
+    if not (cfg.cmp.enabled and cfg.cmp.raw_dir):
+        return previous
+    fresh = collect_iot_summary(
+        raw_dir=cfg.cmp.raw_dir,
+        target_date=target_dt.strftime("%Y%m%d"),
+        mapping_path=cfg.iccid_location_file,
+        dashboard_dirs=[
+            cfg.output_raw_root / "iot" / date_compact,
+            cfg.output_root / "images",
+            cfg.cmp.raw_dir,
+        ],
+    )
+    if fresh is None:
+        logger.warning("IoT summary refresh produced no result; keeping previous summary")
+        return previous
+    return fresh
+
+
 def _archive_raw_artifacts(
     cfg: AppConfig,
     date_compact: str,
@@ -792,6 +821,15 @@ def run_daily_pipeline(
                             logger.warning(
                                 "CMP crawler retry error at %s: %s", slot, cmp_crawler_result.error
                             )
+                        else:
+                            # A successful retry may save a fresh dashboard screenshot;
+                            # recompute iot_summary so the payload uses it instead of
+                            # any stale same-date screenshot captured earlier.
+                            refreshed = _refresh_iot_summary(
+                                cfg, target_dt, date_compact, iot_summary
+                            )
+                            if refreshed is not None:
+                                iot_summary = refreshed
                     except Exception as exc:
                         logger.error(
                             "Deferred retry CMP crawler at %s failed: %s", slot, exc

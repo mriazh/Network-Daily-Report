@@ -269,6 +269,82 @@ def test_deferred_retry_cmp_failure_triggers_retry(monkeypatch, tmp_path):
     assert result["wa_sent"] is True
 
 
+def test_deferred_cmp_recovery_refreshes_iot_summary_with_fresh_dashboard(monkeypatch, tmp_path):
+    """Initial CMP fails (no fresh screenshot), deferred retry saves it, and the
+    payload must use the refreshed iot_summary rather than the stale pre-run one."""
+    import network_report.pipeline as pipeline
+    from network_report.collectors.cmp_crawler import CmpExportResult
+    from network_report.collectors.iot_m2m import IotDailySummary
+
+    cfg = _base_cfg(tmp_path)
+    cfg.cmp.enabled = True
+    cfg.cmp.username = "user"
+    cfg.cmp.password = "pass"
+    cfg.cmp.email = "user@example.com"
+    cfg.cmp.imap_host = "imap.example.com"
+    cfg.cmp.imap_port = 993
+    cfg.cmp.raw_dir = tmp_path / "cmp_raw"
+    cfg.netcare.enabled = False  # only CMP fails
+
+    recorder = MagicMock()
+    recorder.send_pipeline_delayed.return_value = True
+    recorder.send_report.return_value = True
+    recorder.send_success.return_value = True
+
+    calls = {"count": 0}
+
+    def fake_run_cmp_crawler(*args, **kwargs):
+        calls["count"] += 1
+        # Attempt 1 fails before any screenshot; retry succeeds and writes a fresh one.
+        return CmpExportResult(error=None if calls["count"] > 1 else "Login failed")
+
+    stale_summary = IotDailySummary(
+        date_str="20261230",
+        total_usage_gb=508.91,
+        active_sessions=37,
+        top_daily=[("SITE-A", 1.0)],
+        top_periodic=[("SITE-A", 8.38)],
+        periodic_range_str="01-30 (Month to Date)",
+    )
+    fresh_summary = IotDailySummary(
+        date_str="20261230",
+        total_usage_gb=221.88,
+        active_sessions=41,
+        top_daily=[("SITE-A", 1.0)],
+        top_periodic=[("SITE-A", 8.38)],
+        periodic_range_str="01-30 (Month to Date)",
+    )
+
+    collected = {"count": 0}
+
+    def fake_collect_iot_summary(**kwargs):
+        collected["count"] += 1
+        # Pre-retry call returns the stale summary; the post-retry refresh returns fresh.
+        return stale_summary if collected["count"] == 1 else fresh_summary
+
+    monkeypatch.setattr(pipeline, "load_config", lambda: cfg)
+    monkeypatch.setattr(pipeline, "GowaNotifier", lambda settings: recorder)
+    monkeypatch.setattr(pipeline, "_archive_raw_artifacts", lambda **kw: None)
+    monkeypatch.setattr(pipeline, "run_cmp_crawler", fake_run_cmp_crawler)
+    monkeypatch.setattr(pipeline, "_wait_until_slot", lambda slot: None)
+    monkeypatch.setattr(
+        pipeline,
+        "_build_mrtg_payload",
+        lambda circuits, cfg, date_iso, date_compact: {"ASTINET": []},
+    )
+    _stub_collectors(monkeypatch, pipeline)
+    monkeypatch.setattr(pipeline, "collect_iot_summary", fake_collect_iot_summary)
+
+    result = pipeline.run_daily_pipeline(
+        date_input="today", send_wa=True, test_mode=False, o_deferred_retry=True
+    )
+
+    assert calls["count"] == 2  # initial + one retry
+    assert collected["count"] == 2  # initial build + refresh after recovery
+    assert result["payload"]["iot"]["total_usage_gb"] == 221.88
+    assert result["payload"]["iot"]["active_sessions"] == 41
+
+
 def test_deferred_retry_both_collectors_fail(monkeypatch, tmp_path):
     """Deferred retry: both CMP and MRTG fail -> both retried independently."""
     import network_report.pipeline as pipeline

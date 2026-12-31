@@ -3,6 +3,7 @@
 import base64
 import builtins
 import logging
+import os
 import subprocess
 from pathlib import Path
 
@@ -1382,12 +1383,80 @@ def test_find_dashboard_image_prefers_dated_match(tmp_path: Path):
     stale = _write_dashboard_image(images_dir, "dashboard_20261011.png")
     dated_dir = raw_dir / "20261012"
     hit = _write_dashboard_image(dated_dir)
-    _write_dashboard_image(images_dir)
+    _touch_mtime(hit, 1767174061)  # 23:01 WIB
+    images_copy = _write_dashboard_image(images_dir)
+    _touch_mtime(images_copy, 1767082440)  # 00:34 WIB, older same-date capture
 
     assert find_dashboard_image([dated_dir, images_dir], "20261012") == hit
     assert find_dashboard_image([dated_dir], "20261012") == hit
     assert find_dashboard_image([images_dir], "20261010") is None
     assert stale.exists()
+
+
+def _touch_mtime(path: Path, ts: float) -> None:
+    """Pin file mtime so ordering does not depend on filesystem clock granularity."""
+    os.utime(path, (ts, ts))
+
+
+def test_find_dashboard_image_picks_newest_across_all_dirs(tmp_path: Path):
+    """Same-date screenshots: the newest capture wins even when an older one sits
+    in the first searched dir (regression: raw/iot/20261230/dashboard_20261230_003400.png
+    shadowed a fresh output/images/dashboard_20261230.png)."""
+    from network_report.collectors.iot_m2m import find_dashboard_image
+
+    raw_iot_dir = tmp_path / "raw" / "iot" / "20261230"
+    images_dir = tmp_path / "images"
+    stale = _write_dashboard_image(raw_iot_dir, "dashboard_20261230_003400.png")
+    _touch_mtime(stale, 1767082440)  # 2026-12-30 00:34 WIB
+    fresh = _write_dashboard_image(images_dir, "dashboard_20261230.png")
+    _touch_mtime(fresh, 1767174061)  # 2026-12-30 23:01 WIB
+
+    assert find_dashboard_image([raw_iot_dir, images_dir], "20261230") == fresh
+
+
+def test_iot_summary_prefers_fresh_same_date_dashboard_over_stale(tmp_path: Path, monkeypatch):
+    """Deferred retry saved dashboard_{date}.png; it must beat the stale 003400 capture."""
+    from network_report.collectors import iot_m2m
+
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir()
+    images_dir = tmp_path / "images"
+    mapping_file = tmp_path / "iccid_mapping.xlsx"
+    _create_iccid_mapping_file(mapping_file, [("8988234000001234567", "SITE-A")])
+    _create_daily_cmp_file(
+        raw_dir / "report_20261230_DAILY_USAGE_by_SIM.xlsx",
+        "2026-12-30",
+        [("8988234000001234567", 1_073_741_824)],
+    )
+    _create_monthly_cmp_file_dated(
+        raw_dir / "report_202612_MONTHLY_USAGE_by_SIM.xlsx",
+        "2026-12-30",
+        [("8988234000001234567", 9_000_000_000)],
+    )
+    stale = _write_dashboard_image(raw_dir / "20261230", "dashboard_20261230_003400.png")
+    _touch_mtime(stale, 1767082440)  # 00:34 WIB
+    fresh = _write_dashboard_image(images_dir, "dashboard_20261230.png")
+    _touch_mtime(fresh, 1767174061)  # 23:01 WIB, deferred retry success
+
+    monkeypatch.setattr(
+        iot_m2m,
+        "_read_image_text",
+        lambda p: (
+            "Total Usage\n508.91 GB"
+            if p == stale
+            else "Total Usage\n221.88 GB\nUser Session Aktif : 41"
+        ),
+    )
+
+    summary = collect_iot_summary(
+        raw_dir,
+        "2026-12-30",
+        mapping_file,
+        dashboard_dirs=[raw_dir / "20261230", images_dir],
+    )
+    assert summary is not None
+    assert summary.total_usage_gb == 221.88
+    assert summary.active_sessions == 41
 
 
 def test_extract_dashboard_metrics_parses_total_and_sessions(tmp_path: Path, monkeypatch):
@@ -1422,6 +1491,7 @@ def test_extract_dashboard_metrics_parses_total_and_sessions(tmp_path: Path, mon
     # Unreadable dashboard yields no override
     monkeypatch.setattr(iot_m2m, "_read_image_text", lambda p: "")
     assert extract_dashboard_metrics(img) == (None, None)
+
 
 
 def test_iot_summary_uses_dashboard_total_usage(tmp_path: Path, monkeypatch):
